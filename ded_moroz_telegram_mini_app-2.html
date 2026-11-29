@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#172b58">
+  <title>Дед Мороз: Подарочный рейс</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #10234d; font-family: system-ui, -apple-system, Arial, sans-serif;
+      color: white; touch-action: none;
+    }
+    #game { display:block; width:100vw; height:100vh; }
+    .hud {
+      position: fixed; z-index: 2; top: max(12px, env(safe-area-inset-top));
+      left: 14px; right: 14px; display:flex; justify-content:space-between;
+      gap: 8px; pointer-events:none; font-weight:800; text-shadow:0 2px 5px #18305a;
+    }
+    .pill { background:rgba(10,25,58,.58); border:1px solid rgba(255,255,255,.2);
+      border-radius:18px; padding:8px 12px; backdrop-filter:blur(8px); }
+    .overlay {
+      position:fixed; inset:0; z-index:3; display:flex; align-items:center;
+      justify-content:center; padding:24px; background:rgba(8,20,48,.48);
+    }
+    .panel {
+      width:min(440px, 100%); text-align:center; padding:26px 22px;
+      border-radius:26px; background:linear-gradient(160deg,rgba(25,55,105,.96),rgba(12,30,69,.96));
+      border:1px solid rgba(255,255,255,.25); box-shadow:0 18px 60px rgba(0,0,0,.3);
+    }
+    h1 { margin:0 0 10px; font-size:clamp(27px,7vw,38px); line-height:1.08; }
+    p { color:#e2edff; line-height:1.5; margin:10px 0 20px; }
+    button {
+      border:0; border-radius:18px; padding:14px 26px; width:100%;
+      background:linear-gradient(180deg,#ffdb72,#ffad35); color:#542b10;
+      font-size:18px; font-weight:900; box-shadow:0 5px 0 #c77a26;
+    }
+    button:active { transform:translateY(3px); box-shadow:0 2px 0 #c77a26; }
+    .hint { font-size:13px; opacity:.8; margin-top:14px; }
+    .hidden { display:none; }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <div class="hud">
+    <div class="pill">🎁 Подарки: <span id="score">0</span></div>
+    <div class="pill">❤️ Жизни: <span id="lives">3</span></div>
+  </div>
+
+  <div class="overlay" id="startScreen">
+    <div class="panel">
+      <div style="font-size:58px;margin-bottom:8px">🎅🏻🛷</div>
+      <h1>Подарочный рейс</h1>
+      <p>Помоги Деду Морозу доставить подарки! Лови подарки и уворачивайся от облаков и снегирей.</p>
+      <button id="startBtn">Начать полёт</button>
+      <div class="hint">Управление: веди пальцем по экрану или двигай санями стрелками ← → ↑ ↓</div>
+    </div>
+  </div>
+
+  <div class="overlay hidden" id="endScreen">
+    <div class="panel">
+      <div style="font-size:58px;margin-bottom:8px" id="endEmoji">🎁</div>
+      <h1 id="endTitle">Полёт завершён!</h1>
+      <p id="endText"></p>
+      <button id="restartBtn">Полететь ещё раз</button>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const tg = window.Telegram?.WebApp;
+  if (tg) { tg.ready(); tg.expand(); }
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const livesEl = document.getElementById('lives');
+  const startScreen = document.getElementById('startScreen');
+  const endScreen = document.getElementById('endScreen');
+
+  let W = 0, H = 0, dpr = 1;
+  let running = false, score = 0, lives = 3, lastTime = 0;
+  let objects = [], particles = [], spawnTimer = 0, difficulty = 1;
+  const player = { x: 0, y: 0, tx: 0, ty: 0, w: 150, h: 105, invuln: 0 };
+  // Спрайты персонажа и игровых объектов. Все PNG лежат рядом с HTML-файлом.
+  const santaSleigh = new Image();
+  santaSleigh.src = 'ded_moroz_sleigh.png';
+
+  const giftSprite = new Image();
+  giftSprite.src = 'gift_sprite.png';
+
+  const birdSprite = new Image();
+  birdSprite.src = 'bird_sprite.png';
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    player.x = player.tx = Math.min(W * .22, W - 70);
+    player.y = player.ty = H * .72;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function reset() {
+    score = 0; lives = 3; objects = []; particles = [];
+    spawnTimer = 0; difficulty = 1; player.invuln = 0;
+    player.x = player.tx = W * .22;
+    player.y = player.ty = H * .72;
+    updateHud();
+  }
+  function updateHud() {
+    scoreEl.textContent = score;
+    livesEl.textContent = lives;
+  }
+  function start() {
+    reset(); running = true; lastTime = performance.now();
+    startScreen.classList.add('hidden'); endScreen.classList.add('hidden');
+    requestAnimationFrame(loop);
+  }
+  function finish() {
+    running = false;
+    document.getElementById('endEmoji').textContent = score >= 15 ? '🏆' : '🎅🏻';
+    document.getElementById('endTitle').textContent = score >= 15 ? 'Отличная доставка!' : 'Полёт завершён!';
+    document.getElementById('endText').textContent =
+      `Вы поймали ${score} ${giftWord(score)}! Дед Мороз благодарит за помощь!`;
+    endScreen.classList.remove('hidden');
+  }
+  function giftWord(n) {
+    const a = n % 10, b = n % 100;
+    if (b >= 11 && b <= 14) return 'подарков';
+    if (a === 1) return 'подарок';
+    if (a >= 2 && a <= 4) return 'подарка';
+    return 'подарков';
+  }
+
+  function setTarget(x, y) {
+    if (!running) return;
+    player.tx = Math.max(48, Math.min(W - 48, x));
+    player.ty = Math.max(H * .25, Math.min(H - 80, y));
+  }
+  canvas.addEventListener('pointerdown', e => {
+    canvas.setPointerCapture?.(e.pointerId);
+    setTarget(e.clientX, e.clientY);
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (e.buttons || e.pointerType === 'touch') setTarget(e.clientX, e.clientY);
+  });
+  window.addEventListener('keydown', e => {
+    const step = 38;
+    if (e.key === 'ArrowLeft') player.tx -= step;
+    if (e.key === 'ArrowRight') player.tx += step;
+    if (e.key === 'ArrowUp') player.ty -= step;
+    if (e.key === 'ArrowDown') player.ty += step;
+    player.tx = Math.max(48, Math.min(W - 48, player.tx));
+    player.ty = Math.max(H * .25, Math.min(H - 80, player.ty));
+  });
+
+  function spawn() {
+    const gift = Math.random() < .43;
+    const bird = !gift && Math.random() < .48;
+    const type = gift ? 'gift' : bird ? 'bird' : 'cloud';
+    const size = type === 'cloud' ? 34 + Math.random() * 18 : type === 'gift' ? 27 + Math.random() * 9 : 29 + Math.random() * 8;
+    objects.push({
+      type, x: W + 50, y: 70 + Math.random() * (H - 180),
+      size, speed: (type === 'gift' ? 190 : 230) * difficulty * (.8 + Math.random() * .45),
+      wobble: Math.random() * Math.PI * 2, passed: false
+    });
+  }
+  function burst(x, y, emoji) {
+    for (let i = 0; i < 9; i++) particles.push({
+      x, y, vx: (Math.random() - .5) * 150, vy: (Math.random() - .7) * 150,
+      life: .65, emoji
+    });
+  }
+  function hit(a, b, factor = .65) {
+    const dx = a.x - b.x, dy = a.y - b.y;
+    return Math.hypot(dx, dy) < a.r + b.size * factor;
+  }
+
+  function update(dt) {
+    difficulty = 1 + score * .025;
+    player.x += (player.tx - player.x) * Math.min(1, dt * 7);
+    player.y += (player.ty - player.y) * Math.min(1, dt * 7);
+    player.invuln = Math.max(0, player.invuln - dt);
+
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawn();
+      spawnTimer = Math.max(.38, 1.05 - difficulty * .08) * (.7 + Math.random() * .5);
+    }
+
+    // Радиус столкновения приблизительно соответствует саням на экране.
+    const p = { x: player.x, y: player.y, r: Math.max(34, Math.min(46, W * .085)) };
+    for (let i = objects.length - 1; i >= 0; i--) {
+      const o = objects[i];
+      o.x -= o.speed * dt;
+      o.wobble += dt * 3;
+      o.y += Math.sin(o.wobble) * 12 * dt;
+
+      if (hit(p, o, o.type === 'cloud' ? .7 : .8)) {
+        if (o.type === 'gift') {
+          score++; burst(o.x, o.y, '✨'); objects.splice(i, 1); updateHud(); continue;
+        } else if (!o.passed && player.invuln <= 0) {
+          lives--; player.invuln = 1.25; o.passed = true;
+          burst(player.x, player.y, '💥'); updateHud();
+          if (lives <= 0) { finish(); return; }
+        }
+      }
+      if (o.x < -70) objects.splice(i, 1);
+    }
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const q = particles[i]; q.x += q.vx * dt; q.y += q.vy * dt; q.life -= dt;
+      if (q.life <= 0) particles.splice(i, 1);
+    }
+  }
+
+  function drawBackground(time) {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#183b78'); g.addColorStop(.58, '#75bce8'); g.addColorStop(1, '#e4f6ff');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    // Далёкие снежные облака
+    ctx.globalAlpha = .2;
+    for (let i = 0; i < 7; i++) {
+      const x = ((i * 190 - time * .018) % (W + 240) + W + 240) % (W + 240) - 120;
+      const y = 65 + (i % 4) * H * .19;
+      ctx.fillStyle = '#fff'; ctx.beginPath();
+      ctx.ellipse(x, y, 75, 20, 0, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // Снежинки
+    ctx.fillStyle = 'rgba(255,255,255,.8)';
+    for (let i = 0; i < 48; i++) {
+      const x = (i * 97 + time * (.015 + (i % 3) * .008)) % W;
+      const y = (i * 67 + time * (.025 + (i % 4) * .009)) % H;
+      ctx.beginPath(); ctx.arc(x, y, i % 4 === 0 ? 2 : 1, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  function drawPlayer() {
+    ctx.save(); ctx.translate(player.x, player.y);
+    if (player.invuln > 0 && Math.floor(player.invuln * 12) % 2 === 0) ctx.globalAlpha = .4;
+    if (santaSleigh.complete && santaSleigh.naturalWidth) {
+      const ratio = santaSleigh.naturalWidth / santaSleigh.naturalHeight;
+      const h = Math.min(112, H * .19);
+      const w = h * ratio;
+      ctx.drawImage(santaSleigh, -w * .48, -h * .52, w, h);
+    } else {
+      ctx.font = '64px "Apple Color Emoji","Segoe UI Emoji",sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('🛷', 0, 14);
+      ctx.font = '38px "Apple Color Emoji","Segoe UI Emoji",sans-serif';
+      ctx.fillText('🎅🏻', -5, -22);
+    }
+    ctx.restore();
+  }
+  function drawObjects() {
+    for (const o of objects) {
+      ctx.save();
+      ctx.translate(o.x, o.y);
+
+      if (o.type === 'gift' && giftSprite.complete && giftSprite.naturalWidth) {
+        const w = o.size * 1.65;
+        const h = w * giftSprite.naturalHeight / giftSprite.naturalWidth;
+        ctx.shadowColor = 'rgba(255,205,90,.65)';
+        ctx.shadowBlur = 12;
+        ctx.drawImage(giftSprite, -w / 2, -h / 2, w, h);
+      } else if (o.type === 'bird' && birdSprite.complete && birdSprite.naturalWidth) {
+        const w = o.size * 2.15;
+        const h = w * birdSprite.naturalHeight / birdSprite.naturalWidth;
+        ctx.drawImage(birdSprite, -w / 2, -h / 2, w, h);
+      } else {
+        // Облака остаются нарисованными, а PNG-объекты имеют emoji-запасной вариант.
+        ctx.font = `${o.size * 1.65}px "Apple Color Emoji","Segoe UI Emoji",sans-serif`;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(o.type === 'gift' ? '🎁' : o.type === 'bird' ? '🐦' : '☁️', 0, 0);
+      }
+      ctx.restore();
+    }
+    for (const q of particles) {
+      ctx.globalAlpha = Math.max(0, q.life / .65);
+      ctx.font = '20px sans-serif'; ctx.fillText(q.emoji, q.x, q.y);
+    }
+    ctx.globalAlpha = 1;
+  }
+  function loop(now) {
+    if (!running) return;
+    const dt = Math.min((now - lastTime) / 1000, .035); lastTime = now;
+    update(dt);
+    drawBackground(now); drawObjects(); drawPlayer();
+    if (running) requestAnimationFrame(loop);
+  }
+
+  document.getElementById('startBtn').addEventListener('click', start);
+  document.getElementById('restartBtn').addEventListener('click', start);
+  drawBackground(0); drawObjects(); drawPlayer();
+})();
+</script>
+</body>
+</html>
